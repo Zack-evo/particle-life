@@ -24,12 +24,60 @@
             outline: none;  /* because of the 'tabindex' focus trick */
             background-color: var(--canvas-bg-color);
         }
+
+        /* Recording indicator: a red dot and elapsed time, hidden until
+           recording starts. Fixed to the viewport so it stays visible
+           whatever the canvas size. */
+        #recording-indicator {
+            position: fixed;
+            top: 12px;
+            left: 12px;
+            display: none;
+            align-items: center;
+            gap: 8px;
+            padding: 6px 12px;
+            border-radius: 4px;
+            background-color: rgba(0, 0, 0, 0.65);
+            color: #ff4d4d;
+            font: 13px/1 monospace;
+            letter-spacing: 0.08em;
+            pointer-events: none;   /* never intercepts clicks on the canvas */
+            z-index: 10000;
+        }
+
+        #recording-indicator.visible {
+            display: flex;
+        }
+
+        #recording-indicator .dot {
+            width: 10px;
+            height: 10px;
+            border-radius: 50%;
+            background-color: #ff2d2d;
+            animation: recording-pulse 1s ease-in-out infinite;
+        }
+
+        @keyframes recording-pulse {
+            0%, 100% { opacity: 1; }
+            50% { opacity: 0.25; }
+        }
+
+        /* Respect a reduced-motion preference: no blinking, still clearly red. */
+        @media (prefers-reduced-motion: reduce) {
+            #recording-indicator .dot { animation: none; }
+        }
     </style>
 </head>
 
 <body>
     <!-- 'tabindex' is a trick to make the canvas capture key events -->
     <canvas id="canvas" tabindex="1"></canvas>
+
+    <!-- Shown only while a recording is running -->
+    <div id="recording-indicator" role="status" aria-live="polite">
+        <span class="dot"></span>
+        <span id="recording-label">REC</span>
+    </div>
 
     <script src="https://cdn.jsdelivr.net/npm/lil-gui@0.17"></script>
 
@@ -62,7 +110,18 @@
                 },
                 // Export a video recording
                 video: () => {
-                    mediaRecorder.state == 'recording' ? mediaRecorder.stop() : mediaRecorder.start();
+                    if (mediaRecorder.state == 'recording') {
+                        mediaRecorder.stop();
+                    } else {
+                        try {
+                            mediaRecorder.start();
+                        } catch (err) {
+                            // e.g. the stream was closed; do not leave the
+                            // indicator claiming a recording that never began.
+                            hideRecordingIndicator();
+                            console.error('could not start recording:', err);
+                        }
+                    }
                 },
             },
             explore: false,
@@ -958,8 +1017,52 @@
         mediaRecorder.ondataavailable = function (e) {
             chunks.push(e.data);
         };
+
+        // Recording indicator ----------------------------------------------
+        // A blinking red dot plus elapsed time, so it is obvious when a
+        // recording is running. Kept out of the canvas itself, otherwise it
+        // would be baked into the exported video.
+        const recIndicator = document.getElementById('recording-indicator');
+        const recLabel = document.getElementById('recording-label');
+        let recTimer = null;
+        let recStartedAt = 0;
+
+        function formatElapsed(ms) {
+            const total = Math.floor(ms / 1000);
+            const m = Math.floor(total / 60);
+            const s = total % 60;
+            return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+        }
+
+        function showRecordingIndicator() {
+            if (!recIndicator) return;
+            recStartedAt = Date.now();
+            recIndicator.classList.add('visible');
+            if (recLabel) recLabel.textContent = 'REC 00:00';
+            if (recTimer) clearInterval(recTimer);
+            recTimer = setInterval(() => {
+                if (recLabel) recLabel.textContent = 'REC ' + formatElapsed(Date.now() - recStartedAt);
+            }, 1000);
+        }
+
+        function hideRecordingIndicator() {
+            if (recTimer) { clearInterval(recTimer); recTimer = null; }
+            if (recIndicator) recIndicator.classList.remove('visible');
+            if (recLabel) recLabel.textContent = 'REC';
+        }
+
+        // The recorder is the source of truth: if start() is refused (no
+        // support, or a permission problem) the indicator must not claim a
+        // recording that is not happening.
+        mediaRecorder.onstart = function () {
+            showRecordingIndicator();
+            console.log('recording started');
+        };
+
         // Download video after recording is stopped
         mediaRecorder.onstop = function (e) {
+            hideRecordingIndicator();
+            console.log('recording stopped, ' + chunks.length + ' chunk(s)');
             // Chunks ---> Blob
             const blob = new Blob(chunks, { 'type': 'video/mp4' });
             // Blob -----> DataURL
@@ -970,6 +1073,11 @@
 
             // Reset Chunks
             chunks = [];
+        };
+
+        mediaRecorder.onerror = function (e) {
+            hideRecordingIndicator();
+            console.error('recording failed:', e.error || e);
         };
         
         // mediaRecorder.start(); // Start recording
