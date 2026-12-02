@@ -29,6 +29,12 @@ deployed; run `particle_life.html` from your own copy instead (see
 
 ## What this fork adds
 
+![The fork running: recording indicator, torus enabled, 8 workers](images/fork-overview.png)
+
+*All four additions in one frame: the recording indicator at the top-left, the
+torus checkbox, Workers set to 8, and the Save/Load settings buttons — all in
+the Config panel at the right.*
+
 All changes are confined to `particle_life.html` (the 2D JavaScript version).
 The C++, Python, Lua and 3D variants are untouched.
 
@@ -37,6 +43,11 @@ The C++, Python, Lua and 3D variants are untouched.
 The world is no longer a box with walls. Opposite edges are joined, so an atom
 leaving the right edge re-enters at the left with its velocity unchanged — the
 same for top and bottom. Toggle with **Config → Torus (wrap edges)**.
+
+![Torus and Workers controls, with Wall Repel greyed out](images/fork-torus-workers.png)
+
+*Torus is checked and Workers is set to 8. Wall Repel is greyed out because it
+is meaningless on a torus — it would leave a repulsion band along the seam.*
 
 Making this seamless needed more than a coordinate wrap:
 
@@ -87,11 +98,12 @@ Notes:
 
 ### Saved presets (JSON)
 
-**Config → Save settings** writes a `.json` file; **Load settings** reads one
-back. A preset stores the seed, colour count, atoms per colour, atom radius,
-time scale, viscosity, gravity, wall repel, click-pulse duration, random
-exploration settings, worker count, torus flag, drawing toggles, background
-colour, the full rules matrix, per-colour radii, and every atom position.
+**Config → Save settings (.json)** writes a `.json` file; **Load settings
+(.json)** reads one back. A preset stores the seed, colour count, atoms per
+colour, atom radius, time scale, viscosity, gravity, wall repel, click-pulse
+duration, random exploration settings, worker count, torus flag, drawing
+toggles, background colour, the full rules matrix, per-colour radii, and every
+atom position.
 
 Positions are stored rather than replayed from the seed, because spawning
 depends on canvas size — replaying a seed in a different window would put the
@@ -112,6 +124,8 @@ time in the top-left of the viewport while a recording is running. It is drawn
 outside the canvas, so it never appears in the exported video, and it is driven
 by the recorder's own start/stop/error events — if recording fails to start, the
 badge stays off rather than claiming otherwise.
+
+![The recording indicator, top-left, showing REC 00:11](images/fork-recording-indicator.png)
 
 ---
 
