@@ -91,6 +91,8 @@
                 randomAtoms(settings.atoms.count, true)
                 updateGUIDisplay()
             },
+            saveSettings: () => saveSettingsFile(),
+            loadSettings: () => loadSettingsFile(),
             gui: null,
         }
 
@@ -152,6 +154,8 @@
             configFolder.add(settings, 'randomRules').name('Random Rules')
             configFolder.add(settings, 'symmetricRules').name('Symmetric Rules')
             const torusCtrl = configFolder.add(settings, 'torus').name('Torus (wrap edges)').listen()
+            configFolder.add(settings, 'saveSettings').name('Save settings (.json)')
+            configFolder.add(settings, 'loadSettings').name('Load settings (.json)')
             configFolder.add(settings, 'numColors', 1, 7, 1).name('Number of Colors')
                 .listen().onFinishChange(v => {
                     setNumberOfColors();
@@ -748,6 +752,185 @@
 
             if (pulse != 0) pulse -= (pulse > 0) ? 1 : -1;
             if (settings.explore) exploreParameters();
+        }
+
+        // --- Save / load a complete setting --------------------------------
+        // settings itself cannot be serialised: it holds functions (reset,
+        // export, ...) and a circular reference to the GUI. A preset therefore
+        // records the plain values field by field.
+        const PRESET_FORMAT = 'particle_life_settings';
+        const PRESET_VERSION = 1;
+
+        function snapshotSettings() {
+            return {
+                format: PRESET_FORMAT,
+                version: PRESET_VERSION,
+                saved_at: new Date().toISOString(),
+                seed: settings.seed,
+                numColors: settings.numColors,
+                canvas: { width: canvas.width, height: canvas.height },
+                atoms: {
+                    count: settings.atoms.count,
+                    radius: settings.atoms.radius,
+                },
+                drawings: {
+                    lines: settings.drawings.lines,
+                    circle: settings.drawings.circle,
+                    clusters: settings.drawings.clusters,
+                    background_color: settings.drawings.background_color,
+                },
+                explore: settings.explore,
+                explorePeriod: settings.explorePeriod,
+                time_scale: settings.time_scale,
+                viscosity: settings.viscosity,
+                gravity: settings.gravity,
+                pulseDuration: settings.pulseDuration,
+                wallRepel: settings.wallRepel,
+                torus: settings.torus,
+                rules: JSON.parse(JSON.stringify(settings.rules)),
+                radii: Object.assign({}, settings.radii),
+                // Positions are saved rather than replayed from the seed: they
+                // also depend on the canvas size at spawn time, so regenerating
+                // them would land somewhere else on a different screen.
+                positions: atoms.map((a) => [
+                    Math.round(a[0] * 100) / 100,
+                    Math.round(a[1] * 100) / 100,
+                ]),
+            };
+        }
+
+        function saveSettingsFile() {
+            const data = snapshotSettings();
+            const blob = new Blob([JSON.stringify(data, null, 1)], { type: 'application/json' });
+            const url = URL.createObjectURL(blob);
+            const name = `particle_life_${settings.seed}.json`;
+            const link = document.createElement('a');
+            link.href = url;
+            link.download = name;
+            link.click();
+            link.remove();
+            setTimeout(() => URL.revokeObjectURL(url), 1000);
+            console.log(`saved ${name}: ${data.positions.length} atoms, ${settings.numColors} colors`);
+            return name;
+        }
+
+        function loadSettingsFile() {
+            if (!document.body) return;   // no DOM to hang the picker on
+            const input = document.createElement('input');
+            input.type = 'file';
+            input.accept = '.json,application/json';
+            input.style.display = 'none';
+            input.addEventListener('change', () => {
+                const file = input.files && input.files[0];
+                if (!file) { input.remove(); return; }
+                const reader = new FileReader();
+                reader.onload = () => {
+                    try {
+                        applySettingsSnapshot(JSON.parse(String(reader.result)));
+                    } catch (err) {
+                        console.error('could not load settings:', err);
+                        if (typeof window.alert === 'function') {
+                            window.alert('Could not load that file: ' + err.message);
+                        }
+                    } finally {
+                        input.remove();
+                    }
+                };
+                reader.onerror = () => {
+                    console.error('could not read file:', reader.error);
+                    input.remove();
+                };
+                reader.readAsText(file);
+            });
+            document.body.appendChild(input);
+            input.click();
+        }
+
+        // Missing or malformed fields keep their current value rather than
+        // throwing, so a hand-edited or older file still loads what it can.
+        function applySettingsSnapshot(data) {
+            if (!data || data.format !== PRESET_FORMAT) {
+                throw new Error('not a particle life settings file');
+            }
+            if (Number(data.version) > PRESET_VERSION) {
+                throw new Error('file was written by a newer version');
+            }
+            const num = (v, fallback) => (Number.isFinite(Number(v)) ? Number(v) : fallback);
+            const bool = (v, fallback) => (typeof v === 'boolean' ? v : fallback);
+            const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+
+            // Colours first: rules and radii are keyed by colour name.
+            settings.numColors = Math.round(clamp(num(data.numColors, settings.numColors), 1, predefinedColors.length));
+            setNumberOfColors();
+
+            settings.seed = num(data.seed, settings.seed);
+            settings.time_scale = clamp(num(data.time_scale, settings.time_scale), 0.1, 5);
+            settings.viscosity = clamp(num(data.viscosity, settings.viscosity), 0.1, 2);
+            settings.gravity = clamp(num(data.gravity, settings.gravity), 0, 1);
+            settings.pulseDuration = clamp(num(data.pulseDuration, settings.pulseDuration), 1, 100);
+            settings.wallRepel = num(data.wallRepel, settings.wallRepel);
+            settings.explore = bool(data.explore, settings.explore);
+            settings.explorePeriod = num(data.explorePeriod, settings.explorePeriod);
+            settings.torus = bool(data.torus, settings.torus);
+
+            if (data.atoms) {
+                settings.atoms.count = Math.max(1, Math.round(num(data.atoms.count, settings.atoms.count)));
+                settings.atoms.radius = clamp(num(data.atoms.radius, settings.atoms.radius), 1, 10);
+            }
+            if (data.drawings) {
+                const d = data.drawings;
+                settings.drawings.lines = bool(d.lines, settings.drawings.lines);
+                settings.drawings.circle = bool(d.circle, settings.drawings.circle);
+                settings.drawings.clusters = bool(d.clusters, settings.drawings.clusters);
+                if (typeof d.background_color === 'string') {
+                    settings.drawings.background_color = d.background_color;
+                }
+            }
+
+            for (const c1 of settings.colors) {
+                settings.rules[c1] = settings.rules[c1] || {};
+                for (const c2 of settings.colors) {
+                    const v = data.rules && data.rules[c1] ? num(data.rules[c1][c2], 0) : 0;
+                    settings.rules[c1][c2] = clamp(v, -1, 1);
+                }
+                const r = data.radii ? num(data.radii[c1], 80) : 80;
+                settings.radii[c1] = clamp(r, 1, maxRadius);
+            }
+            flattenRules();
+
+            // Atoms: restore the saved positions, rescaled to the current canvas
+            // so the same preset looks the same in a differently sized window.
+            atoms.length = 0;
+            clusters.length = 0;
+            const positions = Array.isArray(data.positions) ? data.positions : null;
+            const savedW = data.canvas ? num(data.canvas.width, canvas.width) : canvas.width;
+            const savedH = data.canvas ? num(data.canvas.height, canvas.height) : canvas.height;
+            const sx = savedW > 0 ? canvas.width / savedW : 1;
+            const sy = savedH > 0 ? canvas.height / savedH : 1;
+
+            if (positions && positions.length) {
+                const nColors = settings.colors.length;
+                // create() fills one colour group at a time, so the colour of
+                // atom i is floor(i / perColor), not i modulo the colour count.
+                const perColor = Math.max(1, Math.round(positions.length / nColors));
+                settings.atoms.count = perColor;
+                positions.forEach((p, i) => {
+                    const x = wrap(num(p && p[0], 0) * sx, canvas.width);
+                    const y = wrap(num(p && p[1], 0) * sy, canvas.height);
+                    const color = Math.min(nColors - 1, Math.floor(i / perColor));
+                    atoms.push([x, y, 0, 0, color]);
+                });
+            } else {
+                randomAtoms(settings.atoms.count, true);
+            }
+
+            // Rebuild the GUI: rule rows depend on the colour count, and the
+            // torus toggle has to re-sync the Wall Repel control.
+            updateGUIDisplay();
+            document.title = 'Life #' + settings.seed;
+            window.location.hash = '#' + settings.seed;
+            console.log(`loaded settings: ${atoms.length} atoms, ${settings.colors.length} colors`);
+            return true;
         }
 
 
