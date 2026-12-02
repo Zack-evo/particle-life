@@ -2,18 +2,186 @@
 ![GitHub](https://img.shields.io/github/license/hunar4321/life_code)
 
 # Particle Life Simulation
-A simple program to simulate primitive Artificial Life using simple rules of attraction or repulsion among atom-like particles, producing complex self-organzing life-like patterns. Excluding the GUI elements, the code is less than a page. The video tutorial and walkthrough are available below.
+
+A simple program to simulate primitive Artificial Life using simple rules of attraction or repulsion among atom-like particles, producing complex self-organizing life-like patterns. Excluding the GUI elements, the code is less than a page. The video tutorial and walkthrough are available below.
+
+> **This is a fork.** The original project is [hunar4321/particle-life](https://github.com/hunar4321/particle-life)
+> by Hunar Ahmad. This fork adds wrap-around topology, parallel physics, and
+> settings presets to the JavaScript version. See
+> [What this fork adds](#what-this-fork-adds) below. Credit for the idea, the
+> original implementation, and all of the C++ and Python code belongs upstream.
 
 Learn More Here (YouTube video tutorial):
 -----------------------------------------------
 https://youtu.be/0Kx4Y9TVMGg
 
-Online Demo (JavaScript version):
+Online Demo (JavaScript version, upstream):
 -------------
-Click here for a live demo (JavaScript): 
+Click here for a live demo (JavaScript):
   - 2d - https://hunar4321.github.io/particle-life/particle_life.html
   - 3d - https://hunar4321.github.io/particle-life/particle_life_3d.html
-  
+
+The demo above runs the *upstream* version. This fork's version is not
+deployed; run `particle_life.html` from your own copy instead (see
+[Running this fork](#running-this-fork)).
+
+---
+
+## What this fork adds
+
+All changes are confined to `particle_life.html` (the 2D JavaScript version).
+The C++, Python, Lua and 3D variants are untouched.
+
+### Torus topology (on by default)
+
+The world is no longer a box with walls. Opposite edges are joined, so an atom
+leaving the right edge re-enters at the left with its velocity unchanged — the
+same for top and bottom. Toggle with **Config → Torus (wrap edges)**.
+
+Making this seamless needed more than a coordinate wrap:
+
+- **Forces** use the minimum image convention, so atoms interact across the
+  seam instead of only across the canvas.
+- **Rendering** draws ghost images of atoms and cluster rings just past the
+  opposite edge, so anything straddling the seam is not sliced in half.
+- **Interaction lines** are drawn to the wrapped neighbour position, so a line
+  crossing the seam stays short instead of spanning the whole canvas.
+- **Spawning** fills the whole world rather than the old 50px inset, which
+  would have left an empty strip along the seam at t=0.
+- **Wall Repel** is disabled and greyed out while torus is on; it would
+  otherwise leave a permanent repulsion band along the seam.
+
+Turn torus off to get the original bounded behaviour, which is unchanged and
+bit-identical to upstream.
+
+### Parallel physics
+
+The force loop is O(atoms²) and dominated the frame. It now runs across worker
+threads, one shard of the outer loop per worker.
+
+Measured on an i5-8350U (4 cores / 8 threads), 6 colours × 500 atoms:
+
+| | physics step | whole frame |
+|---|---|---|
+| 1 thread | 104–110 ms | ~10 fps |
+| 8 workers | 33 ms | ~20 fps |
+
+About 3.2× on the physics step, and closer to 2× end to end — rendering 3000
+atoms stays on the main thread at ~16 ms and becomes the floor. The 3.2×
+rather than 8× is expected: four physical cores with hyperthreading.
+
+The parallel and single-threaded paths produce **identical** results
+(maximum difference 0.0 across torus on/off, gravity, wall repel and click
+pulse, at 1, 3 and 8 workers). Set **Config → Workers** to the number of
+threads you want, or 0 to run single-threaded for comparison.
+
+Notes:
+
+- No `SharedArrayBuffer` is used. It requires cross-origin isolation, which
+  this page does not have, so state moves by message passing.
+- Positions travel as `Float64`. A `Float32` round trip quantises them to about
+  seven significant digits, which is enough drift to visibly diverge in a
+  chaotic simulation.
+- **Draw Lines** forces the single-threaded path, because line drawing happens
+  inside the force loop. Expect the framerate to drop when it is on.
+
+### Saved presets (JSON)
+
+**Config → Save settings** writes a `.json` file; **Load settings** reads one
+back. A preset stores the seed, colour count, atoms per colour, atom radius,
+time scale, viscosity, gravity, wall repel, click-pulse duration, random
+exploration settings, worker count, torus flag, drawing toggles, background
+colour, the full rules matrix, per-colour radii, and every atom position.
+
+Positions are stored rather than replayed from the seed, because spawning
+depends on canvas size — replaying a seed in a different window would put the
+atoms somewhere else. Storing the rules matrix explicitly also means anything
+produced by **Random Exploration** survives, which the seed alone never could.
+
+Presets are rescaled to the current window on load, so a file saved at
+900×720 opens proportionally in a 1800×1440 canvas. Loading rebuilds the GUI to
+match the restored colour count.
+
+Unknown fields fall back to their current value and out-of-range values are
+clamped, so a hand-edited or older file still loads what it can.
+
+### Recording indicator
+
+The **Export → Video: Start / stop** button now shows a red dot and elapsed
+time in the top-left of the viewport while a recording is running. It is drawn
+outside the canvas, so it never appears in the exported video, and it is driven
+by the recorder's own start/stop/error events — if recording fails to start, the
+badge stays off rather than claiming otherwise.
+
+---
+
+## Running this fork
+
+No build step and no server. Open the file directly:
+
+```
+xdg-open particle_life.html
+```
+
+or point a browser at `file:///path/to/particle-life/particle_life.html`.
+
+Append `#<seed>` to the URL to start from a specific seed, e.g.
+`particle_life.html#91651088029`.
+
+The only external dependency is `lil-gui` from a CDN, which needs network
+access on first load.
+
+## Controls
+
+| Config | |
+|---|---|
+| Reset | re-spawn atoms with the current seed |
+| Random Rules | new rules from a new seed |
+| Symmetric Rules | average each rule pair so A→B equals B→A |
+| Torus (wrap edges) | wrap-around topology, on by default |
+| Workers | physics threads; 0 runs single-threaded |
+| Save / Load settings | JSON presets |
+| Number of Colors | 1–7 (the upstream README's "four particle types" is out of date) |
+| Atoms per-color | up to 1000 |
+| Time Scale, Viscosity, Gravity | dynamics |
+| Click Pulse Duration | strength of the click impulse |
+| Wall Repel | edge repulsion; only active when torus is off |
+
+**Drawings**
+
+| Drawings | |
+|---|---|
+| Radius | atom size |
+| Circle Shape | draw atoms as circles rather than squares |
+| Track Clusters | draw rings around detected clusters |
+| Draw Lines | draw lines between interacting atoms (slow; disables workers) |
+| Background Color | |
+
+Keyboard, with the canvas focused:
+
+- `r` — random rules
+- `s` — symmetric rules
+- `o` — reset atoms
+- `t` — toggle Track Clusters
+
+Click the canvas to apply an impulse at the cursor; **shift-click** pulls
+instead of pushes.
+
+## Known issues
+
+- **Video export is mislabeled.** The recorder is created without an explicit
+  `mimeType`, so Chromium records WebM, but the Blob is typed `video/mp4` and
+  the download carries no file extension. Some players cope; some do not. The
+  image export is likewise saved without a `.png` extension.
+- **Cluster tracking has a bug.** `trackClusters()` clears its accumulators
+  with `for (let a of accums) a = [...]`, which only rebinds the loop variable,
+  so the sums are never reset. Cluster centroids can drift. Pre-existing in
+  upstream.
+- Rendering is the bottleneck once physics is parallelised; every atom is
+  redrawn each frame with no culling or spatial index.
+
+---
+
 Interface (C++ version)
 --------------------------------------------------------
 ![](images/interface.jpg)
@@ -28,7 +196,7 @@ You do not need to be exact with the parameters to reproduce these patterns. The
 
 ![](images/some_patterns.jpg)
 
-To use:
+To use the C++ version:
 -------------
 Download this repo. unzip the file then go to /particle_life/bin/ folder and click on particle_life.exe
 
@@ -45,9 +213,11 @@ Alternatively, generate a new openFramework project and add ofxGui. Once the pro
 
 You can now compile the C++ code on your machine.
 
-The JavaScript code is as simple as this: 
+The minimal JavaScript version:
 -------------------------------------
-Also, look at the particle_life.html file for a more optimized version - thanks to those who have contributed. 
+`particle_life.html` in this fork is the optimized version. The original
+single-page demonstration is kept below for reference — it has no GUI, no
+torus, and no workers, which makes it a clearer illustration of the core idea.
 
 ```html
 <canvas id="life" width="500" height="500"></canvas>
@@ -144,18 +314,39 @@ Conway's game of life,
 Cellular automata,
 Self organzing patterns,
 
-This project was inspired by: Jeffery Ventrella's Clusters http://www.ventrella.com/Clusters/. I do not have access to Ventrella's code but I guess the main difference of this project from the other particle life projects is that I did not implement collision detection and this made simulating thousands of particles possible in real-time. Also, I added GUI controls to change the parameters in real-time allowing easy fine-tuning and exploration, hence, I was able to find some never-seen-before patterns emerge form some extremely simple models of relations. 
+This project was inspired by: Jeffery Ventrella's Clusters http://www.ventrella.com/Clusters/. I do not have access to Ventrella's code but I guess the main difference of this project from the other particle life projects is that I did not implement collision detection and this made simulating thousands of particles possible in real-time. Also, I added GUI controls to change the parameters in real-time allowing easy fine-tuning and exploration, hence, I was able to find some never-seen-before patterns emerge form some extremely simple models of relations.
 The code here is probably an order of magnitude simpler than any other Artificial Life codes out there because I started this code solely as an educational material for non-programmers and general audience to prove the point that complexity can arise from simplicity.
 
 
 Todos:
 --------------------
-1. Adding the ability to save and load parameters (so that people can easily share the interesting models they find)
-2. Ability to add more particle types (currently it is fixed to four particle types)
-3. Currently, the biggest bottleneck is the nested for-loops (which calculate the pairwise distance among all particles) making the computational complexity quadratic. It would be amazing if we could find a way around.
-4. Alternative to point 3, computing the pairwise distances are embarrassingly parallel so it can be computed on GPU.
-5. Adding the ability to resize the screen and improving boundary-checking as many fast moving particles can escape the screen bounds.
-6. Adding a more intuitive UI so that it gives the ability for a finer control over the parameters.
-7. Adding a randomize button or, even better, having a simple meta rule to mutate the initial rule continously and recursively. This way the patterns will never get stuck on a local maximum and will keep changing!
-8. A better way to fine-tune is to use an evolutionary algorithm to select and optimize the parameters but one needs to write a fitness function for that. I currently don't know what fitness function corresponds to in the realm of this program. In our world the fitness function is competition and survival of the fittest. However, here we fine-tune and select the parameters that produce interesting patterns for us but the word "interesting" is easier to say than to define!
+Status as of this fork. Items 1, 5, 6 and 7 are addressed in the JavaScript
+version; the rest are untouched upstream.
 
+1. ~~Saving and loading parameters, so interesting models can be shared~~ —
+   done, see [Saved presets](#saved-presets-json). Note this fork stores JSON
+   files rather than the C++ version's flat numeric format.
+2. Ability to add more particle types. **Partially done:** the JS version
+   supports up to 7 colours (upstream was fixed at 4). The C++ version is still
+   fixed at four.
+3. The nested for-loops make the pairwise distance calculation quadratic. Still
+   the case, but it now runs in parallel across worker threads — see
+   [Parallel physics](#parallel-physics). A spatial index or grid would cut the
+   work itself, which is the bigger remaining win.
+4. Computing pairwise distances on the GPU. Untouched. Workers are a partial
+   answer; WebGL or WebGPU compute would go further.
+5. ~~Resizing the screen and boundary checking~~ — the canvas now follows the
+   window and dimensions are rounded and re-assigned only on change, so atoms
+   no longer escape on resize. Fast-moving atoms are wrapped or reflected
+   correctly at the boundary.
+6. ~~A more intuitive UI~~ — partially. The Config panel now groups torus,
+   workers and presets, and gives presets their own controls. Not a redesign.
+7. ~~A randomize button, or a meta rule that mutates rules continuously~~ —
+   done. **Random Exploration** already mutated rules periodically in
+   upstream; this fork keeps it and it is now captured by saved presets.
+8. A better way to fine-tune would be an evolutionary algorithm over the
+   parameters, which needs a fitness function. I currently don't know what
+   fitness function corresponds to in the realm of this program. In our world
+   the fitness function is competition and survival of the fittest. But here we
+   fine-tune and select the parameters that produce interesting patterns for
+   us but the word "interesting" is easier to say than to define!
