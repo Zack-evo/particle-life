@@ -137,6 +137,9 @@
             gravity: 0.0,  // pulling downward
             pulseDuration: 10,
             wallRepel: 40,
+            // Number of physics workers. 0 means single-threaded. Capped at the
+            // number of logical CPUs the browser reports.
+            workers: Math.max(1, Math.min(navigator.hardwareConcurrency || 4, 16)),
             torus: true,  // true: opposite edges are joined (a torus); false: solid reflecting walls
             reset: () => {
                 randomAtoms(settings.atoms.count, true)
@@ -213,6 +216,13 @@
             configFolder.add(settings, 'randomRules').name('Random Rules')
             configFolder.add(settings, 'symmetricRules').name('Symmetric Rules')
             const torusCtrl = configFolder.add(settings, 'torus').name('Torus (wrap edges)').listen()
+            const maxWorkers = Math.max(1, Math.min(navigator.hardwareConcurrency || 4, 16));
+            configFolder.add(settings, 'workers', 0, maxWorkers, 1).name('Workers (0 = 1 thread)')
+                .listen()
+                .onFinishChange(() => {
+                    settings.workers = Math.max(0, Math.min(settings.workers | 0, maxWorkers));
+                    rebuildPhysicsPool();
+                })
             configFolder.add(settings, 'saveSettings').name('Save settings (.json)')
             configFolder.add(settings, 'loadSettings').name('Load settings (.json)')
             configFolder.add(settings, 'numColors', 1, 7, 1).name('Number of Colors')
@@ -346,8 +356,15 @@
         }
 
         function updateCanvasDimensions() {
-            canvas.width = window.innerWidth * 0.9;
-            canvas.height = window.innerHeight * 0.9;
+            // Assigning canvas.width resets the bitmap even when the value is
+            // unchanged, so only touch it when the size really moved. Otherwise
+            // the canvas is cleared every frame, and because the parallel path
+            // draws from a promise callback the compositor can sample in the gap
+            // and show a permanently blank canvas.
+            const w = Math.round(window.innerWidth * 0.9);
+            const h = Math.round(window.innerHeight * 0.9);
+            if (canvas.width !== w) canvas.width = w;
+            if (canvas.height !== h) canvas.height = h;
         }
 
         // --- Torus helpers -------------------------------------------------
@@ -597,7 +614,6 @@
         // Canvas Dimensions
         updateCanvasDimensions()
 
-
         // Params for click-based pulse event
         var pulse = 0;
         var pulse_x = 0,
@@ -706,6 +722,16 @@
                 total_v += Math.abs(a[3]);
             }
             // update positions now
+            advancePositions();
+            total_v /= atoms.length;
+        };
+
+        // Position integration, shared by the single-threaded and parallel paths
+        // so the two cannot drift apart.
+        function advancePositions() {
+            const W = canvas.width;
+            const H = canvas.height;
+            const tor = settings.torus;
             for (const a of atoms) {
                 a[0] += a[2]
                 a[1] += a[3]
@@ -736,8 +762,229 @@
                 }
 
             }
+        }
+
+        // --- Parallel physics --------------------------------------------
+        // The inner loop is O(atoms^2), which is where all the time goes. The
+        // outer loop shards cleanly: a worker handling atoms [start, end) needs
+        // every position but only writes its own slice of the force array.
+        //
+        // SharedArrayBuffer is not available here (the page is not cross-origin
+        // isolated, so it is undefined even when served), so state moves by
+        // message passing: positions go out each frame, forces come back.
+        //
+        // The kernel is deliberately a pure function of its message - rules are
+        // sent every frame rather than cached - so a changed rule can never be
+        // missed and there is no versioning to get wrong. For 7 colours that is
+        // 56 floats against ~24KB of positions, so the redundancy is free.
+        const PHYSICS_WORKER_SOURCE = [
+            'self.onmessage = function (e) {',
+            '  var m = e.data;',
+            '  var pos = m.pos, col = m.col, rules = m.rules, radii2 = m.radii2;',
+            '  var numColors = m.numColors, W = m.W, H = m.H, tor = m.tor;',
+            '  var start = m.start, end = m.end;',
+            '  var halfW = W * 0.5, halfH = H * 0.5;',
+            '  var N = col.length;',
+            '  var n = end - start;',
+            '  var fx = new Float64Array(n);',
+            '  var fy = new Float64Array(n);',
+            '  for (var i = start; i < end; i++) {',
+            '    var ax = pos[i * 2], ay = pos[i * 2 + 1];',
+            '    var ci = col[i];',
+            '    var idx = ci * numColors;',
+            '    var r2 = radii2[ci];',
+            '    var rr = tor ? Math.sqrt(r2) : 0;',
+            '    var nearX = tor && (ax < rr || ax > W - rr);',
+            '    var nearY = tor && (ay < rr || ay > H - rr);',
+            '    var sx = 0, sy = 0;',
+            '    for (var j = 0; j < N; j++) {',
+            '      var g = rules[idx + col[j]];',
+            '      var dx = ax - pos[j * 2];',
+            '      var dy = ay - pos[j * 2 + 1];',
+            '      if (nearX) dx = dx < -halfW ? dx + W : dx > halfW ? dx - W : dx;',
+            '      if (nearY) dy = dy < -halfH ? dy + H : dy > halfH ? dy - H : dy;',
+            '      if (dx !== 0 || dy !== 0) {',
+            '        var d = dx * dx + dy * dy;',
+            '        if (d < r2) {',
+            '          var F = g / Math.sqrt(d);',
+            '          sx += F * dx; sy += F * dy;',
+            '        }',
+            '      }',
+            '    }',
+            '    fx[i - start] = sx; fy[i - start] = sy;',
+            '  }',
+            '  self.postMessage({ start: start, end: end, fx: fx, fy: fy },',
+            '                   [fx.buffer, fy.buffer]);',
+            '};',
+        ].join('\n');
+
+        // Positions travel as Float64, not Float32: a Float32 round trip
+        // quantises them to ~7 significant digits, which makes the parallel
+        // path differ from the single-threaded one by ~1e-4 and lets a chaotic
+        // simulation drift away from it. Doubles survive the copy exactly, so
+        // both paths compute identical numbers. The extra bandwidth is real
+        // (about 48KB per worker per frame at 3000 atoms) but small next to the
+        // cost of the force loop.
+        var physicsPool = null;
+        var posBuf = null;
+        var colBuf = null;
+
+        function createPhysicsPool(count) {
+            if (!count || typeof Worker !== 'function') return null;
+            let url;
+            try {
+                url = URL.createObjectURL(new Blob([PHYSICS_WORKER_SOURCE], { type: 'text/javascript' }));
+            } catch (err) {
+                console.warn('cannot create worker source:', err);
+                return null;
+            }
+            const workers = [];
+            for (let i = 0; i < count; i++) {
+                try {
+                    workers.push(new Worker(url));
+                } catch (err) {
+                    // file:// can refuse workers in some builds; use what we got.
+                    console.warn('worker ' + i + ' failed:', err);
+                    break;
+                }
+            }
+            if (!workers.length) {
+                URL.revokeObjectURL(url);
+                return null;
+            }
+
+            const pending = new Set();
+
+            const callWorker = (w, msg) => new Promise((resolve, reject) => {
+                const entry = { reject };
+                pending.add(entry);
+                w.onmessage = (e) => { pending.delete(entry); resolve(e.data); };
+                w.onerror = (e) => { pending.delete(entry); reject(new Error(e.message || 'worker error')); };
+                w.postMessage(msg);
+            });
+
+            return {
+                count: workers.length,
+                dead: false,
+                terminate() {
+                    // Reject anything in flight first. A terminated worker never
+                    // answers, so without this the caller's promise would hang
+                    // forever and the simulation would freeze on the next frame.
+                    this.dead = true;
+                    const err = new Error('physics pool terminated');
+                    err.terminated = true;
+                    for (const entry of pending) entry.reject(err);
+                    pending.clear();
+                    for (const w of workers) w.terminate();
+                    URL.revokeObjectURL(url);
+                },
+                // One simulation step: pack state, shard it out, collect forces.
+                // Each worker gets one contiguous block of the outer loop.
+                async step() {
+                    const N = atoms.length;
+                    if (N === 0) return [];
+                    if (!posBuf || posBuf.length !== N * 2) posBuf = new Float64Array(N * 2);
+                    if (!colBuf || colBuf.length !== N) colBuf = new Uint8Array(N);
+                    for (let i = 0; i < N; i++) {
+                        const a = atoms[i];
+                        posBuf[i * 2] = a[0];
+                        posBuf[i * 2 + 1] = a[1];
+                        colBuf[i] = a[4];
+                    }
+
+                    const W = canvas.width;
+                    const H = canvas.height;
+                    const n = workers.length;
+                    const per = Math.ceil(N / n);
+                    const jobs = [];
+                    for (let i = 0; i < n; i++) {
+                        const start = i * per;
+                        const end = Math.min(N, start + per);
+                        if (start >= end) continue;
+                        jobs.push(callWorker(workers[i], {
+                            pos: posBuf,
+                            col: colBuf,
+                            rules: settings.rulesArray,
+                            radii2: settings.radii2Array,
+                            numColors: settings.numColors,
+                            W: W,
+                            H: H,
+                            tor: settings.torus,
+                            start: start,
+                            end: end,
+                        }));
+                    }
+                    return Promise.all(jobs);
+                },
+            };
+        }
+
+        function rebuildPhysicsPool() {
+            if (physicsPool) { physicsPool.terminate(); physicsPool = null; }
+            // A terminated pool rejects its in-flight step; clearing the flag here
+            // means a rebuild can never leave the loop stuck waiting.
+            busy = false;
+            const count = Math.max(0, Math.min(settings.workers | 0, 16));
+            if (count === 0) {
+                console.log('physics: single-threaded');
+                return;
+            }
+            physicsPool = createPhysicsPool(count);
+            console.log(physicsPool
+                ? 'physics: ' + physicsPool.count + ' worker(s)'
+                : 'physics: workers unavailable, single-threaded');
+        }
+
+        // Adds everything that is not a pairwise rule (pulse, wall repel,
+        // gravity), then integrates velocity. Mirrors the ordering inside
+        // applyRules so the two paths compute the same numbers.
+        function integrateFromShards(shards) {
+            total_v = 0.;
+            const W = canvas.width;
+            const H = canvas.height;
+            const tor = settings.torus;
+            const vmix = (1. - settings.viscosity);
+            const ts = settings.time_scale;
+
+            for (const sh of shards) {
+                if (!sh) continue;
+                const fxArr = sh.fx;
+                const fyArr = sh.fy;
+                for (let i = sh.start; i < sh.end; i++) {
+                    const a = atoms[i];
+                    const ax = a[0];
+                    const ay = a[1];
+                    let fx = fxArr[i - sh.start];
+                    let fy = fyArr[i - sh.start];
+
+                    if (pulse != 0) {
+                        const dx = tor ? wrapDelta(ax - pulse_x, W) : ax - pulse_x;
+                        const dy = tor ? wrapDelta(ay - pulse_y, H) : ay - pulse_y;
+                        const d = dx * dx + dy * dy;
+                        if (d > 0) {
+                            const F = 100. * pulse / (d * ts);
+                            fx += F * dx;
+                            fy += F * dy;
+                        }
+                    }
+                    if (!tor && settings.wallRepel > 0) {
+                        const d = settings.wallRepel;
+                        const strength = 0.1;
+                        if (ax < d) fx += (d - ax) * strength;
+                        if (ax > W - d) fx += (W - d - ax) * strength;
+                        if (ay < d) fy += (d - ay) * strength;
+                        if (ay > H - d) fy += (H - d - ay) * strength;
+                    }
+                    fy += settings.gravity;
+                    a[2] = a[2] * vmix + fx * ts;
+                    a[3] = a[3] * vmix + fy * ts;
+                    total_v += Math.abs(a[2]);
+                    total_v += Math.abs(a[3]);
+                }
+            }
+            advancePositions();
             total_v /= atoms.length;
-        };
+        }
 
 
         // Generate Rules
@@ -752,14 +999,22 @@
         setupClicks()
         setupKeys()
         setupGUI()
+        rebuildPhysicsPool()
 
         console.log('settings', settings)
 
         // Update Frames
         var lastT = Date.now();
+        var busy = false;
         update();
 
         function update() {
+            requestAnimationFrame(update);
+            // A step is already in flight; the next one starts when it lands.
+            // Skipping keeps at most one computation in flight, so a slow frame
+            // cannot pile up an unbounded backlog of pending work.
+            if (busy) return;
+
             // Update Canvas Dimensions - if screen size changed
             const prevW = canvas.width;
             const prevH = canvas.height;
@@ -772,26 +1027,53 @@
                     a[1] = wrap(a[1], canvas.height);
                 }
             }
-            // Background color
-            m.fillStyle = settings.drawings.background_color;
-            m.fillRect(0, 0, canvas.width, canvas.height);
-            // Appy Rules
-            applyRules();
-            // Draw Atoms
-            for (const a of atoms) {
-                drawAtom(a[0], a[1], settings.colors[a[4]]);
+
+            const render = () => {
+                // Background color
+                m.fillStyle = settings.drawings.background_color;
+                m.fillRect(0, 0, canvas.width, canvas.height);
+                // Draw Atoms
+                for (const a of atoms) {
+                    drawAtom(a[0], a[1], settings.colors[a[4]]);
+                }
+                if (settings.drawings.clusters) {
+                    trackClusters();
+                    drawClusters();
+                }
+                updateParams();
+                busy = false;
+            };
+
+            // Line drawing happens inside the force loop, so it can only run on
+            // the main thread; fall back to the single-threaded path for it.
+            if (physicsPool && !settings.drawings.lines) {
+                busy = true;
+                const pool = physicsPool;
+                pool.step()
+                    .then((shards) => {
+                        // The pool was swapped while this step was running: drop
+                        // the stale result rather than integrating it.
+                        if (pool !== physicsPool || pool.dead) { busy = false; return; }
+                        integrateFromShards(shards);
+                        render();
+                    })
+                    .catch((err) => {
+                        busy = false;
+                        // Terminated on purpose (a Workers change) - not a failure.
+                        if (err && err.terminated) return;
+                        console.error('parallel physics failed, falling back:', err);
+                        if (physicsPool === pool) {
+                            physicsPool.terminate();
+                            physicsPool = null;
+                            settings.workers = 0;
+                        }
+                        applyRules();
+                        render();
+                    });
+            } else {
+                applyRules();
+                render();
             }
-            if (settings.drawings.clusters) {
-                trackClusters();
-                drawClusters();
-            }
-
-            updateParams();
-
-            // const inRange = (a) => 0 <= a[0] && a[0] < canvas.width && 0 <= a[1] && a[1] < canvas.height
-            // console.log('inRange', atoms.filter(inRange).length)
-
-            requestAnimationFrame(update);
         };
 
         // post-frame stats and updates
@@ -845,6 +1127,7 @@
                 gravity: settings.gravity,
                 pulseDuration: settings.pulseDuration,
                 wallRepel: settings.wallRepel,
+                workers: settings.workers,
                 torus: settings.torus,
                 rules: JSON.parse(JSON.stringify(settings.rules)),
                 radii: Object.assign({}, settings.radii),
@@ -928,6 +1211,10 @@
             settings.gravity = clamp(num(data.gravity, settings.gravity), 0, 1);
             settings.pulseDuration = clamp(num(data.pulseDuration, settings.pulseDuration), 1, 100);
             settings.wallRepel = num(data.wallRepel, settings.wallRepel);
+            if (Number.isFinite(Number(data.workers))) {
+                const maxWorkers = Math.max(1, Math.min(navigator.hardwareConcurrency || 4, 16));
+                settings.workers = Math.max(0, Math.min(Math.round(Number(data.workers)), maxWorkers));
+            }
             settings.explore = bool(data.explore, settings.explore);
             settings.explorePeriod = num(data.explorePeriod, settings.explorePeriod);
             settings.torus = bool(data.torus, settings.torus);
@@ -986,6 +1273,8 @@
             // Rebuild the GUI: rule rows depend on the colour count, and the
             // torus toggle has to re-sync the Wall Repel control.
             updateGUIDisplay();
+            // The preset carries its own worker count, so the pool must follow.
+            rebuildPhysicsPool();
             document.title = 'Life #' + settings.seed;
             window.location.hash = '#' + settings.seed;
             console.log(`loaded settings: ${atoms.length} atoms, ${settings.colors.length} colors`);
