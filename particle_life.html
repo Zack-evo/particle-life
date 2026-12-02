@@ -78,6 +78,7 @@
             gravity: 0.0,  // pulling downward
             pulseDuration: 10,
             wallRepel: 40,
+            torus: true,  // true: opposite edges are joined (a torus); false: solid reflecting walls
             reset: () => {
                 randomAtoms(settings.atoms.count, true)
             },
@@ -98,8 +99,13 @@
                 (e) => {
                     pulse = settings.pulseDuration;
                     if (e.shiftKey) pulse = -pulse;
-                    pulse_x = e.clientX;
-                    pulse_y = e.clientY;
+                    // Canvas-relative coordinates: clientX/Y are viewport
+                    // positions, and the canvas is not at the top-left corner.
+                    const rect = canvas.getBoundingClientRect();
+                    const scale_x = rect.width ? canvas.width / rect.width : 1;
+                    const scale_y = rect.height ? canvas.height / rect.height : 1;
+                    pulse_x = (e.clientX - rect.left) * scale_x;
+                    pulse_y = (e.clientY - rect.top) * scale_y;
                 }
             )
         }
@@ -145,6 +151,7 @@
             configFolder.add(settings, 'reset').name('Reset')
             configFolder.add(settings, 'randomRules').name('Random Rules')
             configFolder.add(settings, 'symmetricRules').name('Symmetric Rules')
+            const torusCtrl = configFolder.add(settings, 'torus').name('Torus (wrap edges)').listen()
             configFolder.add(settings, 'numColors', 1, 7, 1).name('Number of Colors')
                 .listen().onFinishChange(v => {
                     setNumberOfColors();
@@ -163,7 +170,26 @@
             configFolder.add(settings, 'gravity', 0., 1., 0.05).name('Gravity').listen()
             configFolder.add(settings, 'pulseDuration', 1, 100, 1).name('Click Pulse Duration').listen()
 
-            configFolder.add(settings, 'wallRepel', 0, 100, 1).name('Wall Repel').listen()
+            // Wall Repel pushes atoms away from the canvas edge. On a torus that
+            // becomes a permanent repulsion band along the one seam that must
+            // stay smooth, so the control is only live on the bounded world.
+            const wallRepelCtrl = configFolder.add(settings, 'wallRepel', 0, 100, 1).name('Wall Repel').listen()
+            const syncTorusControls = () => {
+                if (settings.torus) {
+                    wallRepelCtrl.disable()
+                    // The bounded world can leave positions outside a newly
+                    // shrunken canvas; re-wrap so the first torus frame sees
+                    // coordinates the minimum image convention can trust.
+                    for (const a of atoms) {
+                        a[0] = wrap(a[0], canvas.width)
+                        a[1] = wrap(a[1], canvas.height)
+                    }
+                } else {
+                    wallRepelCtrl.enable()
+                }
+            }
+            torusCtrl.onChange(syncTorusControls)
+            syncTorusControls()
             configFolder.add(settings, 'explore').name('Random Exploration').listen()
             // Drawings
             const drawingsFolder = settings.gui.addFolder('Drawings')
@@ -261,13 +287,32 @@
             canvas.height = window.innerHeight * 0.9;
         }
 
+        // --- Torus helpers -------------------------------------------------
+        // Wrap a coordinate into [0, size)
+        const wrap = (v, size) => {
+            const r = v % size;
+            return r < 0 ? r + size : r;
+        }
+
+        // Shortest signed offset, i.e. the minimum image convention. Positions
+        // are kept inside [0, size), so |d| < size and one correction suffices.
+        // The result is the displacement that crosses the seam the short way.
+        const wrapDelta = (d, size) => {
+            const half = size * 0.5;
+            if (d < -half) return d + size;
+            if (d > half) return d - size;
+            return d;
+        }
+
         // Initiate Random locations for Atoms ( used when atoms created )
+        // On a torus, fill the whole world: the 50px inset used for the bounded
+        // canvas would show up as an empty strip along the seam at t=0.
         function randomX() {
-            return mulberry32() * (canvas.width - 100) + 50;
+            return settings.torus ? mulberry32() * canvas.width : mulberry32() * (canvas.width - 100) + 50;
         };
 
         function randomY() {
-            return mulberry32() * (canvas.height - 100) + 50;
+            return settings.torus ? mulberry32() * canvas.height : mulberry32() * (canvas.height - 100) + 50;
         };
 
         /* Create an Atom - Use matrices for x4/5 performance improvement
@@ -335,6 +380,45 @@
             m.stroke();
         };
 
+        // Draw a single atom image, honouring the selected shape
+        function drawAtomAt(x, y, color) {
+            if (settings.drawings.circle) {
+                drawCircle(x, y, color, settings.atoms.radius);
+            } else {
+                drawSquare(x, y, color, settings.atoms.radius);
+            }
+        }
+
+        // Draw an atom, plus its images just past the opposite edges. Without
+        // these, anything straddling the seam is sliced in half: the part at
+        // x~0 does not visibly continue at x~W.
+        function drawAtom(x, y, color) {
+            drawAtomAt(x, y, color);
+            if (!settings.torus) return;
+            const W = canvas.width;
+            const H = canvas.height;
+            const r = settings.atoms.radius + 1;
+            const gx = x < r ? x + W : (x > W - r ? x - W : null);
+            const gy = y < r ? y + H : (y > H - r ? y - H : null);
+            if (gx !== null) drawAtomAt(gx, y, color);
+            if (gy !== null) drawAtomAt(x, gy, color);
+            if (gx !== null && gy !== null) drawAtomAt(gx, gy, color);
+        }
+
+        // Cluster rings get the same treatment, at the ring's own radius, so a
+        // cluster sitting on the seam is drawn whole on both sides.
+        function drawClusterRing(x, y, color, r) {
+            drawCircle(x, y, color, r, false);
+            if (!settings.torus) return;
+            const W = canvas.width;
+            const H = canvas.height;
+            const gx = x < r ? x + W : (x > W - r ? x - W : null);
+            const gy = y < r ? y + H : (y > H - r ? y - H : null);
+            if (gx !== null) drawCircle(gx, y, color, r, false);
+            if (gy !== null) drawCircle(x, gy, color, r, false);
+            if (gx !== null && gy !== null) drawCircle(gx, gy, color, r, false);
+        }
+
         // [position-x, position-y, radius, color]
         //    /* tmp accumulators: */
         //  {count, accum-x, accum-y, accum-d^2, accum-color}]
@@ -350,10 +434,13 @@
         function findNearestCluster(x, y) {
             let best = -1;
             let best_d2 = 1.e38;
+            const W = canvas.width;
+            const H = canvas.height;
+            const tor = settings.torus;
             for (let i = 0; i < clusters.length; ++i) {
                 const c = clusters[i];
-                const dx = c[0] - x;
-                const dy = c[1] - y;
+                const dx = tor ? wrapDelta(c[0] - x, W) : c[0] - x;
+                const dy = tor ? wrapDelta(c[1] - y, H) : c[1] - y;
                 const d2 = dx * dx + dy * dy;
                 if (d2 < best_d2) {
                     best = i;
@@ -369,9 +456,20 @@
                 const a = accums[i];
                 if (a[0] > minClusterSize) {
                     const norm = 1. / a[0];
-                    const new_x = a[1] * norm;
-                    const new_y = a[2] * norm;
-                    max_d = Math.max(max_d, Math.abs(c[0] - new_x), Math.abs(c[1 ] - new_y));
+                    let new_x = a[1] * norm;
+                    let new_y = a[2] * norm;
+                    if (settings.torus) {
+                        // The mean is Euclidean. Nudge it back to the side of the
+                        // seam the cluster actually sits on, otherwise a cluster
+                        // straddling the seam jumps to the middle of the canvas.
+                        new_x = wrap(c[0] + wrapDelta(new_x - c[0], canvas.width), canvas.width);
+                        new_y = wrap(c[1] + wrapDelta(new_y - c[1], canvas.height), canvas.height);
+                    }
+                    // Measure displacement the short way round, so crossing the
+                    // seam does not look like a jump across the whole canvas.
+                    const dxc = settings.torus ? wrapDelta(c[0] - new_x, canvas.width) : c[0] - new_x;
+                    const dyc = settings.torus ? wrapDelta(c[1] - new_y, canvas.height) : c[1] - new_y;
+                    max_d = Math.max(max_d, Math.abs(dxc), Math.abs(dyc));
                     c[0] = new_x;
                     c[1] = new_y;
                 }
@@ -423,7 +521,7 @@
             while (i < clusters.length) {
                 let c = clusters[i];
                 if (c[2] > 0.) {
-                    drawCircle(c[0], c[1], c[3], c[2], false);
+                    drawClusterRing(c[0], c[1], c[3], c[2]);
                     ++i;
                 } else {
                     // remove cluster by swapping with last
@@ -466,16 +564,38 @@
         // Apply Rules ( How atoms interact with each other )
         const applyRules = () => {
             total_v = 0.;
+            const W = canvas.width;
+            const H = canvas.height;
+            const halfW = W * 0.5;
+            const halfH = H * 0.5;
+            const tor = settings.torus;
             // update velocity first
             for (const a of atoms) {
                 let fx = 0;
                 let fy = 0;
+                const ax = a[0];
+                const ay = a[1];
                 const idx = a[4] * settings.numColors;
                 const r2 = settings.radii2Array[a[4]]
+                // A wrap can only change an interaction if this atom lies within
+                // one interaction radius of an edge. That is exact, not an
+                // approximation: if ax is at least r from both edges, every atom
+                // within r of it on the ring is also within r along the straight
+                // line, so the unwrapped difference is already the short way.
+                // Deciding this per atom rather than per pair matters: the four
+                // edge comparisons cost about twice the rest of the loop, and
+                // only atoms near an edge need them.
+                const rr = tor ? Math.sqrt(r2) : 0;
+                const nearX = tor && (ax < rr || ax > W - rr);
+                const nearY = tor && (ay < rr || ay > H - rr);
                 for (const b of atoms) {
                     const g = settings.rulesArray[idx + b[4]];
-                    const dx = a[0] - b[0];
-                    const dy = a[1] - b[1];
+                    // Minimum image convention: on a torus the shortest way to a
+                    // neighbour may be across the seam, not across the canvas.
+                    let dx = ax - b[0];
+                    let dy = ay - b[1];
+                    if (nearX) dx = dx < -halfW ? dx + W : dx > halfW ? dx - W : dx;
+                    if (nearY) dy = dy < -halfH ? dy + H : dy > halfH ? dy - H : dy;
                     if (dx !== 0 || dy !== 0) {
                         const d = dx * dx + dy * dy;
                         if (d < r2) {
@@ -484,15 +604,18 @@
                             fy += F * dy;
 
                             // Draw lines between atoms that are effecting each other.
+                            // Draw to the unwrapped neighbour position (ax - dx) so a
+                            // line crossing the seam stays short instead of spanning
+                            // the whole canvas.
                             if (settings.drawings.lines) {
-                                drawLineBetweenAtoms(a[0], a[1], b[0], b[1], settings.colors[b[4]]);
+                                drawLineBetweenAtoms(ax, ay, ax - dx, ay - dy, settings.colors[b[4]]);
                             }
                         }
                     }
                 }
                 if (pulse != 0) {
-                    const dx = a[0] - pulse_x;
-                    const dy = a[1] - pulse_y;
+                    const dx = tor ? wrapDelta(ax - pulse_x, W) : ax - pulse_x;
+                    const dy = tor ? wrapDelta(ay - pulse_y, H) : ay - pulse_y;
                     const d = dx * dx + dy * dy;
                     if (d > 0) {
                         const F = 100. * pulse / (d * settings.time_scale);
@@ -500,7 +623,9 @@
                         fy += F * dy;
                     }
                 }
-                if (settings.wallRepel > 0) {
+                // Wall Repel only makes sense with solid walls: on a torus the
+                // seam has to stay smooth, so there are no walls to push off.
+                if (!tor && settings.wallRepel > 0) {
                   const d = settings.wallRepel
                   const strength = 0.1
                   if (a[0] <                d) fx += (d -                a[0]) * strength
@@ -522,22 +647,29 @@
                 a[0] += a[2]
                 a[1] += a[3]
 
-                // When Atoms touch or bypass canvas borders
-                if (a[0] < 0) {
-                    a[0] = -a[0];
-                    a[2] *= -1;
-                }
-                if (a[0] >= canvas.width) {
-                    a[0] = 2 * canvas.width - a[0];
-                    a[2] *= -1;
-                }
-                if (a[1] < 0) {
-                    a[1] = -a[1];
-                    a[3] *= -1;
-                }
-                if (a[1] >= canvas.height) {
-                    a[1] = 2 * canvas.height - a[1];
-                    a[3] *= -1;
+                if (tor) {
+                    // Torus: leaving one edge re-enters at the opposite edge, with
+                    // velocity (and therefore speed) unchanged.
+                    a[0] = wrap(a[0], W);
+                    a[1] = wrap(a[1], H);
+                } else {
+                    // When Atoms touch or bypass canvas borders
+                    if (a[0] < 0) {
+                        a[0] = -a[0];
+                        a[2] *= -1;
+                    }
+                    if (a[0] >= W) {
+                        a[0] = 2 * W - a[0];
+                        a[2] *= -1;
+                    }
+                    if (a[1] < 0) {
+                        a[1] = -a[1];
+                        a[3] *= -1;
+                    }
+                    if (a[1] >= H) {
+                        a[1] = 2 * H - a[1];
+                        a[3] *= -1;
+                    }
                 }
 
             }
@@ -566,7 +698,17 @@
 
         function update() {
             // Update Canvas Dimensions - if screen size changed
+            const prevW = canvas.width;
+            const prevH = canvas.height;
             updateCanvasDimensions()
+            if (settings.torus && (canvas.width !== prevW || canvas.height !== prevH)) {
+                // Positions must stay inside [0, size) or the minimum image
+                // convention picks the wrong way round the ring.
+                for (const a of atoms) {
+                    a[0] = wrap(a[0], canvas.width);
+                    a[1] = wrap(a[1], canvas.height);
+                }
+            }
             // Background color
             m.fillStyle = settings.drawings.background_color;
             m.fillRect(0, 0, canvas.width, canvas.height);
@@ -574,11 +716,7 @@
             applyRules();
             // Draw Atoms
             for (const a of atoms) {
-                if (settings.drawings.circle) {
-                    drawCircle(a[0], a[1], settings.colors[a[4]], settings.atoms.radius);
-                } else {
-                    drawSquare(a[0], a[1], settings.colors[a[4]], settings.atoms.radius);
-                }
+                drawAtom(a[0], a[1], settings.colors[a[4]]);
             }
             if (settings.drawings.clusters) {
                 trackClusters();
